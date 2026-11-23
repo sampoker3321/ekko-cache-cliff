@@ -30,7 +30,20 @@ import sys
 ENV_BUNDLE = "EKKO_INDEX_JS"
 START = "/*__ck_probe_v1_start__*/"
 END = "/*__ck_probe_v1_end__*/"
-ANCHOR = "function I7n(t){"
+# 适配不同 Studio 版本的压缩函数名：升级后名字会变，按锚点探测。
+#   (锚点代码, 需要包装的转换函数名)
+PROFILES = [
+    ("function Rat(t,e,r=!1){", "Rat"),  # 2026-11-23 版
+    ("function I7n(t){", "Let"),         # 2026-11-12 版
+]
+
+
+def pick_profile(text):
+    """锚点唯一、且被包装的函数确实以 function 声明存在时才采用。"""
+    for anchor, fn in PROFILES:
+        if text.count(anchor) == 1 and text.count("function %s(" % fn) == 1:
+            return anchor, fn
+    return None
 
 PROBE_JS = r'''/*__ck_probe_v1_start__*/
 (()=>{try{
@@ -42,8 +55,8 @@ const hash=s=>{let h=2166136261>>>0;for(let i=0;i<s.length;i++){h^=s.charCodeAt(
 const prevReq=new Map(),prevBody=new Map();
 const w=o=>{try{fs.appendFileSync(LOG,JSON.stringify(o)+"\n")}catch(_){}};
 const firstChanged=(prev,cur)=>{if(!prev)return null;const n=Math.min(prev.length,cur.length);for(let i=0;i<n;i++)if(prev[i]!==cur[i])return i;return prev.length!==cur.length?n:null};
-const orig=Let;
-Let=function(t,e,r){const out=orig(t,e,r);try{
+const orig=__FN__;
+__FN__=function(t,e,r){const out=orig(t,e,r);try{
 const rid=Date.now().toString(36)+Math.random().toString(36).slice(2,8);
 const msgs=Array.isArray(t?.messages)?t.messages:[];
 const sys=typeof t?.system==="string"?t.system:JSON.stringify(t?.system||"");
@@ -170,11 +183,17 @@ def main():
         if st == "PATCHED":
             print("ALREADY_INSTALLED")
             return 0
-        if text.count(ANCHOR) != 1:
-            print("ERROR: 注入锚点不唯一或不存在（%s 出现 %d 次），bundle 版本可能已变化。"
-                  % (ANCHOR, text.count(ANCHOR)))
+        profile = pick_profile(text)
+        if profile is None:
+            print("ERROR: 没有找到匹配的注入锚点，bundle 版本可能已变化。")
+            for a, f in PROFILES:
+                print("  %-26s wraps %-4s -> anchor=%d, fn=%d"
+                      % (a, f, text.count(a), text.count("function %s(" % f)))
             return 2
-        new_text = text.replace(ANCHOR, PROBE_JS + ANCHOR, 1)
+        anchor, fn_name = profile
+        print("profile: %s -> wraps %s()" % (anchor, fn_name))
+        probe_js = PROBE_JS.replace("__FN__", fn_name)
+        new_text = text.replace(anchor, probe_js + anchor, 1)
 
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     action = "probes" if not args.remove else "probes-remove"

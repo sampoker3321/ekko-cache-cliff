@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Ekko Studio / Hermes 适配器 c7n() 缓存断崖修复补丁（幂等）。
+Ekko Studio / Hermes 适配器 system 消息前移修复补丁（幂等）。
 
 背景见：缓存断崖修复说明-2026-11-12.md 第五章。
-原始 c7n() 会把 messages 中任意位置的 role:"system" 消息抽出并前移合并，
+
+原始适配器会把 messages 中任意位置的 role:"system" 消息抽出并前移合并，
 导致尾部的环境更新/后台任务通知改变最前面的 system prompt，击穿前缀缓存。
 本补丁只合并「开头连续」的 system 消息，后续 system 消息保留原位。
+
+适配说明：
+  Studio 升级会重写并重新压缩 index.js，函数名每个版本都在变。
+  因此本脚本按**代码体**匹配，而不是按函数名：
+    - 2026-11-12 版：命中 c7n()（一处）
+    - 2026-11-23 版：命中 Jos()（Claude Code 路径）和 qos()（Codex 路径）（两处）
 
 用法：
     python patch-ekko-c7n.py --check
@@ -25,6 +32,21 @@ import subprocess
 import sys
 
 ENV_BUNDLE = "EKKO_INDEX_JS"
+
+# 有害代码体的开头部分：收集全部 system 消息并前移合并。
+OLD_HEAD = (
+    'let e=[],r=[];for(let s of t)s?.role==="system"?e.push(s):r.push(s);'
+    'if(e.length===0)return t;if(e.length===1){let s=e[0];'
+    'return t[0]===s?t:[s,...r]}'
+)
+
+# 修复版：只合并开头连续的 system 消息，其余留在原位。
+NEW_HEAD = (
+    'let e=[],r=[],i=0;while(i<t.length&&t[i]?.role==="system")'
+    '{e.push(t[i]);i++}if(e.length<=1)return t;r=t.slice(i);'
+)
+
+MARK = 'while(i<t.length&&t[i]?.role==="system")'
 
 
 def candidate_bundles():
@@ -61,23 +83,6 @@ def find_bundle():
             return p
     return None
 
-# bundle 里的模板字面量内是真实换行符（0x0A 0x0A），不是转义文本
-SEP = "\n\n"
-
-OLD = (
-    'function c7n(t){let e=[],r=[];for(let s of t)s?.role==="system"?e.push(s):r.push(s);'
-    'if(e.length===0)return t;if(e.length===1){let s=e[0];return t[0]===s?t:[s,...r]}'
-    'return[{role:"system",content:e.map(s=>typeof s.content=="string"?s.content:eR(s.content))'
-    '.filter(Boolean).join(`' + SEP + '`)},...r]}'
-)
-
-NEW = (
-    'function c7n(t){let e=[],i=0;while(i<t.length&&t[i]?.role==="system"){e.push(t[i]);i++}'
-    'if(e.length<=1)return t;let r=t.slice(i);'
-    'return[{role:"system",content:e.map(s=>typeof s.content==="string"?s.content:eR(s.content))'
-    '.filter(Boolean).join(`' + SEP + '`)},...r]}'
-)
-
 
 def read_text(path):
     with open(path, "r", encoding="utf-8", newline="") as f:
@@ -90,15 +95,12 @@ def write_text(path, text):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Patch Ekko Studio c7n() system-message merge behavior")
+    ap = argparse.ArgumentParser(description="Patch Ekko Studio system-message merge behavior")
     ap.add_argument("--file", default=None, help="path to dist/server/index.js (auto-detected if omitted)")
     ap.add_argument("--check", action="store_true", help="only check patch state")
     args = ap.parse_args()
 
-    if args.file:
-        path = os.path.abspath(args.file)
-    else:
-        path = find_bundle()
+    path = os.path.abspath(args.file) if args.file else find_bundle()
     if not path or not os.path.isfile(path):
         print("ERROR: bundle not found.")
         print("请用 --file 指定 index.js，或设置环境变量 %s。" % ENV_BUNDLE)
@@ -108,17 +110,19 @@ def main():
         return 2
 
     text = read_text(path)
-    old_n = text.count(OLD)
-    new_n = text.count(NEW)
+    old_n = text.count(OLD_HEAD)
+    new_n = text.count(MARK)
 
-    if new_n == 1 and old_n == 0:
-        print("ALREADY_PATCHED")
-        return 0
-    if old_n != 1:
-        print(f"UNKNOWN_STATE: old_matches={old_n}, new_matches={new_n}; refusing to patch")
-        return 2
-    if new_n != 0:
-        print(f"UNKNOWN_STATE: both old and new present (old={old_n}, new={new_n}); refusing")
+    print(f"bundle: {path}")
+    print(f"hoist blocks (old): {old_n}")
+    print(f"patched blocks (new): {new_n}")
+
+    if old_n == 0:
+        if new_n > 0:
+            print("ALREADY_PATCHED")
+            return 0
+        print("UNKNOWN_STATE: pattern not found; bundle layout changed.")
+        print("  expected substring: " + OLD_HEAD[:70])
         return 2
 
     print("NEEDS_PATCH")
@@ -131,10 +135,9 @@ def main():
     shutil.copy2(path, backup)
     print(f"backup: {backup}")
 
-    patched = text.replace(OLD, NEW, 1)
+    patched = text.replace(OLD_HEAD, NEW_HEAD)
     write_text(path, patched)
 
-    # 语法检查
     try:
         r = subprocess.run(["node", "--check", path], capture_output=True, text=True)
     except FileNotFoundError:
@@ -148,7 +151,7 @@ def main():
             return 3
         print("node --check: OK")
 
-    print("PATCH_APPLIED")
+    print(f"PATCH_APPLIED ({old_n} block(s))")
     print("Restart Ekko Studio for the change to take effect.")
     return 0
 

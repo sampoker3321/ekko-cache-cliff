@@ -32,16 +32,34 @@ if (!BUNDLE) {
 }
 
 const src = fs.readFileSync(BUNDLE, "utf8");
-const start = src.indexOf("function c7n(");
-const end = src.indexOf("function Let(", start);
-if (start < 0 || end < 0) {
-  console.error("FAIL: c7n not found in bundle");
+// 函数名随版本压缩变化：2026-11-12 版是 c7n()，2026-11-23 版是 Jos()/qos()。
+const CANDIDATES = ["function Jos(t){", "function qos(t){", "function c7n(t){"];
+let start = -1;
+let picked = "";
+for (const c of CANDIDATES) {
+  const i = src.indexOf(c);
+  if (i >= 0) {
+    start = i;
+    picked = c;
+    break;
+  }
+}
+if (start < 0) {
+  console.error("FAIL: merge function not found in bundle (looked for " + CANDIDATES.join(", ") + ")");
+  process.exit(1);
+}
+const end = src.indexOf("function ", start + 10);
+if (end < 0) {
+  console.error("FAIL: could not find end of " + picked);
   process.exit(1);
 }
 const fnSrc = src.slice(start, end);
+// 内容提取器：旧版叫 eR()，新版叫 hw()/zO()，行为一致。
 const eR = (c) => (Array.isArray(c) ? c.map((x) => x.text).join("") : String(c));
+const hw = eR;
+const zO = eR;
 // eslint-disable-next-line no-eval
-const c7n = eval(`(${fnSrc.replace(/^function c7n/, "function")})`);
+const c7n = eval(`(${fnSrc.replace(/^function \w+\(/, "function (")})`);
 
 const S = (name) => ({ role: "system", content: [{ type: "text", text: name }] });
 const U = (name) => ({ role: "user", content: name });

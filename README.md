@@ -91,6 +91,8 @@ set EKKO_INDEX_JS=D:\path\to\index.js
 
 **必须重启 Ekko Studio 才会生效。** 升级 Studio 会覆盖 `index.js`，升级后需要重新执行上面的命令。
 
+补丁**按代码体匹配，不依赖函数名**（压缩后每个版本的名字都在变）：2026-11-12 版命中 `c7n()` 一处；2026-11-23 版命中 `Jos()`（Claude Code 路径）和 `qos()`（Codex 路径）两处，输出 `PATCH_APPLIED (2 block(s))` 属于正常。
+
 回滚：把脚本生成的 `index.js.bak-before-c7n-<时间戳>` 覆盖回 `index.js`，再重启。
 
 ### 2. 注入探针（可选）
@@ -109,6 +111,8 @@ python patch-ekko-probes.py --remove  # 移除探针
 - `body`：转换后的 `messages`、`staticChars` / `staticHash`、`firstChanged`、`charOffset`。
 
 日志写入 `~/.hermes-web-ui/logs/cache-debug.log`。注入后同样需要**重启 Studio**。
+
+脚本会自动识别版本并选择包装对象：2026-11-12 版包 `Let()`，2026-11-23 版包 `Rat()`（旧版的 `Let` 在新版已被飞书 SDK 的同名类占用，按名字包装会包错对象）。
 
 > 本探针只记录 request / body，不记录 `resp` 和 `usage`；响应状态与用量由监测脚本从 `hermes-web-ui.db` 读取。
 
