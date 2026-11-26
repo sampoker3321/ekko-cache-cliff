@@ -48,7 +48,28 @@ if (start < 0) {
   console.error("FAIL: merge function not found in bundle (looked for " + CANDIDATES.join(", ") + ")");
   process.exit(1);
 }
-const end = src.indexOf("function ", start + 10);
+// 用花括号配对取出完整函数体：打过探针补丁后，函数后面紧跟的是
+// /*__ck_probe_v1_start__*/ 包裹的 IIFE，按「下一个 function」截断会切坏语法。
+function endOfFunction(text, from) {
+  let depth = 0;
+  let quote = null;
+  let i = from;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") { quote = ch; continue; }
+    if (ch === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); if (e < 0) return -1; i = e + 1; continue; }
+    if (ch === "/" && text[i + 1] === "/") { const e = text.indexOf("\n", i + 2); if (e < 0) return -1; i = e; continue; }
+    if (ch === "{") depth++;
+    else if (ch === "}") { depth--; if (depth === 0) return i + 1; }
+  }
+  return -1;
+}
+const end = endOfFunction(src, src.indexOf("{", start));
 if (end < 0) {
   console.error("FAIL: could not find end of " + picked);
   process.exit(1);

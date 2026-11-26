@@ -4,6 +4,8 @@
 
 一次真实的排查记录：Claude Code 的请求经过 Hermes 适配器转成 OpenAI 格式后，命中率会从 99% 突然掉到 2%–7%，随后又恢复。根因不在上游缓存，而在适配器把对话中途的 `role:"system"` 消息搬到了最前面，导致整个前缀缓存失效。
 
+仓库同时附带**请求级探针**（v2），覆盖 Claude Code 与 Codex 两条转换路径，可用来区分「本机前缀变化」「工具集变化」「上游热 miss」。
+
 > 适用范围：本仓库的修复针对 **Ekko Studio / Hermes 的 `c7n()` 适配器**。根因与适配器实现相关，其他 agent 未必存在同样问题；排查方法（命中率、`staticHash`、`shapeHash`、消息位置）可以迁移。
 
 ---
@@ -105,16 +107,26 @@ python patch-ekko-probes.py           # 备份并注入
 python patch-ekko-probes.py --remove  # 移除探针
 ```
 
-探针会包装 `Let()`，记录：
+探针同时覆盖两条转换路径（v2）：
 
-- `request`：原始 Anthropic 请求的 `system` / `tools` / `messages` 指纹；
-- `body`：转换后的 `messages`、`staticChars` / `staticHash`、`firstChanged`、`charOffset`。
+**Claude Code 路径**（包装 `Rat()` / 旧版 `Let()`），记录：
 
-日志写入 `~/.hermes-web-ui/logs/cache-debug.log`。注入后同样需要**重启 Studio**。
+- `kind:"req"`：原始 Anthropic 请求的 `system` / `tools` / `messages` 指纹；
+- `kind:"body"`：转换后的 `messages`、`staticChars` / `staticHash`、`firstChanged`、`charOffset`。
 
-脚本会自动识别版本并选择包装对象：2026-11-12 版包 `Let()`，2026-11-23 版包 `Rat()`（旧版的 `Let` 在新版已被飞书 SDK 的同名类占用，按名字包装会包错对象）。
+**Codex 路径**（包装 `Aat()`，Responses → chat_completions），记录：
 
-> 本探针只记录 request / body，不记录 `resp` 和 `usage`；响应状态与用量由监测脚本从 `hermes-web-ui.db` 读取。
+- `kind:"codex"`：`instructions` / 顶层 `tools` / `additional_tools` / `input` 的指纹；`input` 里每个 `type` 的条数（`message`、`function_call`、`function_call_output`、`tool_search_call`、`tool_search_output`、`reasoning`…），以及 `tool_search_output` 的**条数 / 字符数 / 内嵌工具数**；
+- `firstChangedItem`：会话级「input 是否纯追加」；`firstChangedItemSameTools`：同一工具集内是否纯追加；`toolsChanged`：顶层 `tools` / `additional_tools` / `instructions` 这一发有没有变；
+- `kind:"codexbody"`：转换后 `messages` 的 `firstChanged`、`staticHash`，以及 `deferredStub`——**上一条 tool 消息是否被压成 `Loaded deferred tools: …` 占位**（这是 Codex 侧「工具定义搬家」的直接证据）。
+
+字段 `route` 区分 `claude` / `codex`。日志写入 `~/.hermes-web-ui/logs/cache-debug.log`。注入后需要**重启 Studio**。
+
+脚本按锚点自动识别版本：2026-11-12 版包 `Let()`，2026-11-23 版包 `Rat()`（旧版的 `Let` 在新版已被飞书 SDK 的同名类占用，按名字包装会包错对象）；Codex 的 `Aat()` 存在才包，缺失不影响 Claude 探针。旧版 v1 探针会被自动识别为 `STATE: LEGACY` 并就地升级。
+
+**请求体落盘**（可选、热开关，不需重启）：设置环境变量 `CK_DUMP=1`，或创建文件 `~/.hermes-web-ui/cache-dump/ENABLED`。落盘文件名 `<rid>-req.json` / `<rid>-out.json`（Claude）、`<rid>-resp-req.json` / `<rid>-resp-out.json`（Codex），单份超过 32MB 跳过。删除 `ENABLED` 即关闭。
+
+> 探针不记录 `resp` 和 `usage`；响应状态与用量由监测脚本从 `hermes-web-ui.db` 读取。Codex 的 rollout JSONL 里 `cached_input_tokens` 常为 0（上游不回该字段），**不要**用它算命中率。
 
 ### 3. 单元测试（可选）
 
@@ -185,6 +197,29 @@ python summarize_experiments.py
 3. **压缩/会话重置**：上下文大幅下降；
 4. **上游热 miss**：本机前缀稳定但 provider 侧缓存未命中，属于 best-effort 缓存的固有行为。
 
+### Codex 侧：`tool_search` 的工具集抖动
+
+`[features] tool_search = true` 的 Codex 会话（`wire_api = "responses"`）会周期性改变请求前缀，**这不是 c7n 能修的，也不是上游抖动**。实测（gpt-6.2-sol，单会话 79 发请求，总 prompt 9.5M）：
+
+```text
+input        cached     miss      hit
+155,362     151,296    4,066   97.4%
+160,449     133,888   26,561   83.4%   ← tool_search_output 载入工具
+173,182      67,200  105,982   38.8%   ← 工具定义搬进 input
+109,056           0  109,056    0.0%   ← 整段重建
+ 70,442      69,888      554   99.2%   ← 新前缀稳定后恢复
+```
+
+机制：`tool_search_output` 携带工具定义全文（实测 4 个工具 = 17.7k 字符 ≈ 2.9k token），Studio 的转换把它压成一行 `Loaded deferred tools: a, b, c`；下一轮 Codex 又把工具定义塞回顶层 `tools` 数组。**工具定义在 `tools` ↔ `input` 之间来回搬，每搬一次前缀就断一次**，幅度约 ±25k–30k token。
+
+可控杠杆：
+
+- 关掉 `tool_search`（工具常驻）：基础 prompt 固定多 2–3 万 token，但前缀不再抖；
+- 减少该 run 的 `mcp_servers`：搬家的体积随之变小；
+- 会话早期一次性载入全部要用的工具，避免在大上下文下逐个补。
+
+判别用探针的 `kind:"codex"`：`tsoCount` / `tsoChars` 增长、`firstChangedItemSameTools` 停在 `prevItemCount`，且 `codexbody.deferredStub=true`，就是这一类。
+
 判断方法：
 
 | 现象 | 结论 |
@@ -193,6 +228,7 @@ python summarize_experiments.py
 | `toolsHash` / `shapeHash` 变化 | 工具集或工具定义变化 |
 | `staticHash` 不变、`firstChanged ≈ prevMsgCount`、`charOffset ≈ totalChars` | 本机前缀稳定 → 上游 |
 | `resp.status` 500/429 | 中转站换通道/重试 |
+| `route:"codex"` 且 `tsoCount` 增长、`firstChangedItemSameTools ≈ prevItemCountSameTools` | Codex `tool_search` 工具集抖动（见上节） |
 
 ## 文档
 
